@@ -15,31 +15,36 @@ final class StoreConfig {
 final class PlayConfig {
   const PlayConfig({
     required this.packageName,
-    required this.language,
+    required this.languages,
     required this.serviceAccount,
   });
 
   /// Google Play のパッケージ名(applicationId)。
   final String packageName;
 
-  /// 掲載情報の言語コード(`store/play/<language>/`)。
-  final String language;
+  /// 掲載情報の言語コード(`store/play/<language>/`)。1つ以上・重複なし。
+  /// 先頭がリリースノートの既定の言語(`release-notes/<バージョン名>.txt` を読める言語)。
+  final List<String> languages;
 
   /// Play Developer API でなりすますサービスアカウント。
   final String serviceAccount;
 }
 
 final class AscConfig {
-  const AscConfig({required this.bundleId, required this.locale});
+  const AscConfig({required this.bundleId, required this.locales});
 
   /// App Store Connect のバンドルID。
   final String bundleId;
 
-  /// 掲載情報のロケール(`store/asc/<locale>/`)。
-  final String locale;
+  /// 掲載情報のロケール(`store/asc/<locale>/`)。1つ以上・重複なし。
+  /// 先頭の扱いは [PlayConfig.languages] と同じ。
+  final List<String> locales;
 }
 
 /// YAMLを読んだ [Map] から [StoreConfig] を組み立てる。
+///
+/// 言語は1つなら `language: ja-JP`(`locale: ja`)、複数なら
+/// `languages: [ja-JP, en-US]`(`locales: [ja, en-US]`)。どちらか一方だけを書く。
 ///
 /// 足りない・空・文字列でない値は [FormatException](どのキーかを含む)。
 /// 知らないキーは無視しない——書き間違い(`packageName` など)が黙って
@@ -48,19 +53,30 @@ StoreConfig parseStoreConfig(Map<Object?, Object?> root) {
   final play = _section(root, 'play', const {
     'package_name',
     'language',
+    'languages',
     'service_account',
   });
-  final asc = _section(root, 'asc', const {'bundle_id', 'locale'});
+  final asc = _section(root, 'asc', const {'bundle_id', 'locale', 'locales'});
   _rejectUnknownKeys(root, const {'play', 'asc'}, path: '');
   return StoreConfig(
     play: PlayConfig(
       packageName: _string(play, 'package_name', section: 'play'),
-      language: _string(play, 'language', section: 'play'),
+      languages: _languages(
+        play,
+        single: 'language',
+        plural: 'languages',
+        section: 'play',
+      ),
       serviceAccount: _string(play, 'service_account', section: 'play'),
     ),
     asc: AscConfig(
       bundleId: _string(asc, 'bundle_id', section: 'asc'),
-      locale: _string(asc, 'locale', section: 'asc'),
+      locales: _languages(
+        asc,
+        single: 'locale',
+        plural: 'locales',
+        section: 'asc',
+      ),
     ),
   );
 }
@@ -88,6 +104,45 @@ String _string(
     throw FormatException('store.yaml: `$section.$key` を文字列で指定してください');
   }
   return value.trim();
+}
+
+/// `language: x`(1つ)か `languages: [x, y]`(複数)のどちらか一方を読む。
+List<String> _languages(
+  Map<Object?, Object?> values, {
+  required String single,
+  required String plural,
+  required String section,
+}) {
+  final hasSingle = values.containsKey(single);
+  final hasPlural = values.containsKey(plural);
+  if (hasSingle && hasPlural) {
+    throw FormatException(
+      'store.yaml: `$section.$single` と `$section.$plural` は'
+      'どちらか一方だけを書いてください',
+    );
+  }
+  if (!hasPlural) return [_string(values, single, section: section)];
+  final list = values[plural];
+  if (list is! List<Object?> || list.isEmpty) {
+    throw FormatException(
+      'store.yaml: `$section.$plural` は1つ以上の文字列のリストで指定してください'
+      '(例 [ja-JP, en-US])',
+    );
+  }
+  final result = <String>[];
+  for (final item in list) {
+    if (item is! String || item.trim().isEmpty) {
+      throw FormatException(
+        'store.yaml: `$section.$plural` の要素は空でない文字列で指定してください',
+      );
+    }
+    final code = item.trim();
+    if (result.contains(code)) {
+      throw FormatException('store.yaml: `$section.$plural` に $code が2回あります');
+    }
+    result.add(code);
+  }
+  return result;
 }
 
 void _rejectUnknownKeys(

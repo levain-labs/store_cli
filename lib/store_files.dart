@@ -7,10 +7,11 @@
 /// ├─ play/<language>/images/{icon.png,featureGraphic.png,phoneScreenshots/*.png}
 /// ├─ asc/<locale>/{name,subtitle,description,…}.txt
 /// ├─ asc/<locale>/screenshots/<画面サイズ種別>/*.png
-/// └─ release-notes/<バージョン名>.txt
+/// └─ release-notes/[<言語>/]<バージョン名>.txt   # domain/release_notes.dart
 /// ```
 ///
-/// `<language>` / `<locale>` は `store.yaml` の値(例: ja-JP / ja)。
+/// `<language>` / `<locale>` は `store.yaml` の値(例: ja-JP / ja)。複数の言語を
+/// 書いたときは、言語ごとのディレクトリを同じ形で読み書きする。
 ///
 /// ファイルやディレクトリが無い項目は「このリポジトリでは管理しない」として扱い、
 /// 読み取り結果に含めない(ストアの値を誤って空にしないため)。
@@ -83,30 +84,33 @@ final class StoreFiles {
   /// `store.yaml` の値。
   final StoreConfig config;
 
-  /// Google Play の言語コード(`store.yaml` の `play.language`)。
-  String get playLanguage => config.play.language;
+  /// Google Play の言語コード(`store.yaml` の `play.languages`。先頭が既定)。
+  List<String> get playLanguages => config.play.languages;
 
-  /// App Store Connect のロケール(`store.yaml` の `asc.locale`)。
-  String get ascLocale => config.asc.locale;
+  /// App Store Connect のロケール(`store.yaml` の `asc.locales`。先頭が既定)。
+  List<String> get ascLocales => config.asc.locales;
 
-  Directory get _playDir => Directory('${root.path}/play/$playLanguage');
-  Directory get _ascDir => Directory('${root.path}/asc/$ascLocale');
+  Directory _playDir(String language) =>
+      Directory('${root.path}/play/$language');
+  Directory _ascDir(String locale) => Directory('${root.path}/asc/$locale');
 
   // ---- テキスト ----
 
-  Map<PlayTextField, String> readPlayText() =>
-      _readText(_playDir, PlayTextField.values);
+  Map<PlayTextField, String> readPlayText(String language) =>
+      _readText(_playDir(language), PlayTextField.values);
 
-  Map<AscTextField, String> readAscText() =>
-      _readText(_ascDir, AscTextField.values);
+  Map<AscTextField, String> readAscText(String locale) =>
+      _readText(_ascDir(locale), AscTextField.values);
 
   /// `pull` の書き出し。ストアに値が無い項目(null)はファイルを作らない。
   /// 書いたファイルのパスを返す。
-  List<String> writePlayText(Map<PlayTextField, String?> values) =>
-      _writeText(_playDir, values);
+  List<String> writePlayText(
+    String language,
+    Map<PlayTextField, String?> values,
+  ) => _writeText(_playDir(language), values);
 
-  List<String> writeAscText(Map<AscTextField, String?> values) =>
-      _writeText(_ascDir, values);
+  List<String> writeAscText(String locale, Map<AscTextField, String?> values) =>
+      _writeText(_ascDir(locale), values);
 
   Map<F, String> _readText<F extends TextFieldSpec>(
     Directory dir,
@@ -136,8 +140,8 @@ final class StoreFiles {
 
   /// Playの画像。ファイル(1枚の種類)またはディレクトリ(複数枚の種類)が
   /// 無ければ null(管理しない)。
-  List<LocalImage>? readPlayImages(PlayImageType type) {
-    final base = '${_playDir.path}/images/${type.apiName}';
+  List<LocalImage>? readPlayImages(String language, PlayImageType type) {
+    final base = '${_playDir(language).path}/images/${type.apiName}';
     if (type.isSingle) {
       final file = File('$base.png');
       return file.existsSync()
@@ -155,8 +159,8 @@ final class StoreFiles {
 
   /// ASCのスクリーンショット。`screenshots/` 直下のディレクトリ名を
   /// 画面サイズ種別(例 `APP_IPHONE_67`)として読む。ディレクトリが無い種別は管理しない。
-  Map<String, List<LocalImage>> readAscScreenshots() {
-    final dir = Directory('${_ascDir.path}/screenshots');
+  Map<String, List<LocalImage>> readAscScreenshots(String locale) {
+    final dir = Directory('${_ascDir(locale).path}/screenshots');
     if (!dir.existsSync()) return {};
     final sets = dir.listSync().whereType<Directory>().toList()
       ..sort((a, b) => a.path.compareTo(b.path));
@@ -185,22 +189,48 @@ final class StoreFiles {
 
   // ---- リリースノート ----
 
-  /// `store/release-notes/<バージョン名>.txt`。無ければ [CliException]。
-  String readReleaseNotes(String versionName) {
-    final String fileName;
-    try {
-      fileName = releaseNotesFileName(versionName);
-    } on FormatException catch (e) {
-      throw CliException('${e.message}: $versionName');
+  /// Play の全言語のリリースノート(言語 → 本文。store.yaml の順)。
+  /// 1言語でも無い・空なら [CliException](一部の言語だけ出すのを防ぐ)。
+  Map<String, String> readPlayReleaseNotes(String versionName) =>
+      _readReleaseNotes(versionName, playLanguages);
+
+  /// ASC の全ロケールのリリースノート。扱いは [readPlayReleaseNotes] と同じ。
+  Map<String, String> readAscReleaseNotes(String versionName) =>
+      _readReleaseNotes(versionName, ascLocales);
+
+  Map<String, String> _readReleaseNotes(
+    String versionName,
+    List<String> languages,
+  ) {
+    final notes = <String, String>{};
+    final missing = <String>[];
+    for (final (index, language) in languages.indexed) {
+      final List<String> paths;
+      try {
+        paths = releaseNotesPaths(versionName, language, primary: index == 0);
+      } on FormatException catch (e) {
+        throw CliException('${e.message}: $versionName');
+      }
+      final file = [
+        for (final path in paths) File('${root.path}/release-notes/$path'),
+      ].where((f) => f.existsSync()).firstOrNull;
+      if (file == null) {
+        missing.add(
+          '  - $language: ${paths.map((p) => 'release-notes/$p').join(' / ')} のどれも無い',
+        );
+        continue;
+      }
+      final text = normalizeText(file.readAsStringSync());
+      if (text.isEmpty) {
+        throw CliException('リリースノートが空です: ${file.path}');
+      }
+      notes[language] = text;
     }
-    final file = File('${root.path}/release-notes/$fileName');
-    if (!file.existsSync()) {
-      throw CliException('リリースノートがありません: ${file.path}');
+    if (missing.isNotEmpty) {
+      throw CliException(
+        ['リリースノートがありません($versionName):', ...missing].join('\n'),
+      );
     }
-    final text = normalizeText(file.readAsStringSync());
-    if (text.isEmpty) {
-      throw CliException('リリースノートが空です: ${file.path}');
-    }
-    return text;
+    return notes;
   }
 }

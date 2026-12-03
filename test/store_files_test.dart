@@ -10,10 +10,10 @@ import 'package:test/test.dart';
 const testConfig = StoreConfig(
   play: PlayConfig(
     packageName: 'jp.example.app',
-    language: 'ja-JP',
+    languages: ['ja-JP'],
     serviceAccount: 'publisher@example.iam.gserviceaccount.com',
   ),
-  asc: AscConfig(bundleId: 'jp.example.app', locale: 'ja'),
+  asc: AscConfig(bundleId: 'jp.example.app', locales: ['ja']),
 );
 
 void main() {
@@ -28,11 +28,11 @@ void main() {
   tearDown(() => root.deleteSync(recursive: true));
 
   test('pull で書いたものを読み直すと同じ値(ストアに無い項目はファイルを作らない)', () {
-    files.writePlayText({
+    files.writePlayText('ja-JP', {
       PlayTextField.title: 'サンプルアプリ',
       PlayTextField.shortDescription: null,
     });
-    expect(files.readPlayText(), {PlayTextField.title: 'サンプルアプリ'});
+    expect(files.readPlayText('ja-JP'), {PlayTextField.title: 'サンプルアプリ'});
     expect(
       File('${root.path}/play/ja-JP/title.txt').readAsStringSync(),
       'サンプルアプリ\n',
@@ -41,14 +41,17 @@ void main() {
   });
 
   test('ASCのテキストは asc/ja/ 配下', () {
-    files.writeAscText({AscTextField.keywords: '食品表示,ラベル'});
+    files.writeAscText('ja', {AscTextField.keywords: '食品表示,ラベル'});
     expect(File('${root.path}/asc/ja/keywords.txt').existsSync(), isTrue);
-    expect(files.readAscText(), {AscTextField.keywords: '食品表示,ラベル'});
+    expect(files.readAscText('ja'), {AscTextField.keywords: '食品表示,ラベル'});
   });
 
   test('画像のファイル・ディレクトリが無い種類は null(管理しない)', () {
-    expect(files.readPlayImages(PlayImageType.icon), isNull);
-    expect(files.readPlayImages(PlayImageType.phoneScreenshots), isNull);
+    expect(files.readPlayImages('ja-JP', PlayImageType.icon), isNull);
+    expect(
+      files.readPlayImages('ja-JP', PlayImageType.phoneScreenshots),
+      isNull,
+    );
   });
 
   test('スクリーンショットはファイル名順、PNG以外は無視', () {
@@ -59,7 +62,7 @@ void main() {
     }
     expect(
       files
-          .readPlayImages(PlayImageType.phoneScreenshots)!
+          .readPlayImages('ja-JP', PlayImageType.phoneScreenshots)!
           .map((i) => i.fileName),
       ['01.png', '02.png'],
     );
@@ -69,30 +72,91 @@ void main() {
     final dir = Directory('${root.path}/asc/ja/screenshots/APP_IPHONE_67')
       ..createSync(recursive: true);
     File('${dir.path}/01.png').writeAsBytesSync([1]);
-    expect(files.readAscScreenshots().keys, ['APP_IPHONE_67']);
+    expect(files.readAscScreenshots('ja').keys, ['APP_IPHONE_67']);
   });
 
-  group('readReleaseNotes', () {
-    test('release-notes/<バージョン名>.txt を読む', () {
-      File('${root.path}/release-notes/1.0.1.txt')
-        ..createSync(recursive: true)
-        ..writeAsStringSync('不具合を直しました\n');
-      expect(files.readReleaseNotes('1.0.1'), '不具合を直しました');
+  group('リリースノート', () {
+    void write(String path, String text) =>
+        File('${root.path}/release-notes/$path')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(text);
+
+    test('1言語なら release-notes/<バージョン名>.txt を読む', () {
+      write('1.0.1.txt', '不具合を直しました\n');
+      expect(files.readPlayReleaseNotes('1.0.1'), {'ja-JP': '不具合を直しました'});
+      expect(files.readAscReleaseNotes('1.0.1'), {'ja': '不具合を直しました'});
+    });
+
+    test('複数言語は言語ごとのディレクトリから読み、Play と ASC で1ファイルを共有できる', () {
+      final multi = StoreFiles(
+        root,
+        config: const StoreConfig(
+          play: PlayConfig(
+            packageName: 'jp.example.app',
+            languages: ['ja-JP', 'en-US'],
+            serviceAccount: 'publisher@example.iam.gserviceaccount.com',
+          ),
+          asc: AscConfig(bundleId: 'jp.example.app', locales: ['ja', 'en-US']),
+        ),
+      );
+      write('1.0.1.txt', '不具合を直しました\n');
+      write('en/1.0.1.txt', 'Bug fixes\n');
+      expect(multi.readPlayReleaseNotes('1.0.1'), {
+        'ja-JP': '不具合を直しました',
+        'en-US': 'Bug fixes',
+      });
+      expect(multi.readAscReleaseNotes('1.0.1'), {
+        'ja': '不具合を直しました',
+        'en-US': 'Bug fixes',
+      });
+
+      write('en-US/1.0.1.txt', 'Bug fixes (US)\n');
+      expect(
+        multi.readPlayReleaseNotes('1.0.1')['en-US'],
+        'Bug fixes (US)',
+        reason: '言語コードどおりのディレクトリが主言語のディレクトリより先',
+      );
+    });
+
+    test('2つ目以降の言語は release-notes/<バージョン名>.txt を読まない(足りない言語を名指しで止める)', () {
+      final multi = StoreFiles(
+        root,
+        config: const StoreConfig(
+          play: PlayConfig(
+            packageName: 'jp.example.app',
+            languages: ['ja-JP', 'en-US'],
+            serviceAccount: 'publisher@example.iam.gserviceaccount.com',
+          ),
+          asc: AscConfig(bundleId: 'jp.example.app', locales: ['ja']),
+        ),
+      );
+      write('1.0.1.txt', '不具合を直しました\n');
+      expect(
+        () => multi.readPlayReleaseNotes('1.0.1'),
+        throwsA(
+          isA<CliException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('en-US'), isNot(contains('ja-JP'))),
+          ),
+        ),
+      );
     });
 
     test('無い・空・バージョン名の形式違いは利用者向けのエラー', () {
       expect(
-        () => files.readReleaseNotes('1.0.1'),
+        () => files.readPlayReleaseNotes('1.0.1'),
         throwsA(isA<CliException>()),
       );
-      File('${root.path}/release-notes/1.0.2.txt')
-        ..createSync(recursive: true)
-        ..writeAsStringSync('\n');
+      write('1.0.2.txt', '\n');
       expect(
-        () => files.readReleaseNotes('1.0.2'),
+        () => files.readPlayReleaseNotes('1.0.2'),
         throwsA(isA<CliException>()),
       );
-      expect(() => files.readReleaseNotes('1.0'), throwsA(isA<CliException>()));
+      expect(
+        () => files.readPlayReleaseNotes('1.0'),
+        throwsA(isA<CliException>()),
+      );
     });
   });
 
@@ -109,9 +173,9 @@ asc:
 ''');
       final opened = StoreFiles.open(root);
       expect(opened.config.play.packageName, 'jp.example.app');
-      expect(opened.playLanguage, 'en-US');
-      expect(opened.ascLocale, 'en-US');
-      opened.writePlayText({PlayTextField.title: 'Example'});
+      expect(opened.playLanguages, ['en-US']);
+      expect(opened.ascLocales, ['en-US']);
+      opened.writePlayText('en-US', {PlayTextField.title: 'Example'});
       expect(
         File('${root.path}/play/en-US/title.txt').existsSync(),
         isTrue,

@@ -48,8 +48,8 @@ final class AscCommands {
   /// `store.yaml` の `asc.bundle_id`。
   String get ascBundleId => _files.config.asc.bundleId;
 
-  /// `store.yaml` の `asc.locale`。
-  String get _locale => _files.ascLocale;
+  /// `store.yaml` の `asc.locales`。
+  List<String> get _locales => _files.ascLocales;
 
   /// `upload` が altool へ鍵を渡すために使う(APIの呼び出しは [_client] が行う)。
   final AscCredentials _credentials;
@@ -62,43 +62,67 @@ final class AscCommands {
     final state = await _load();
     final appInfo = state.selection.appInfoToRead;
     final version = state.selection.versionToRead;
-    final appInfoLoc = appInfo == null
-        ? null
-        : await _appInfoLocalization(appInfo.id);
-    final versionLoc = version == null
-        ? null
-        : await _versionLocalization(version.id);
     stdout.writeln(
       '$_prefix 読み込み元: アプリ情報=${appInfo?.state.raw ?? 'なし'}'
       ' / バージョン=${version == null ? 'なし' : '${version.label} (${version.state.raw})'}',
     );
+    final appInfoLocs = appInfo == null
+        ? <AscLocalization>[]
+        : await _localizations(_appInfoLocalizationsPath(appInfo.id));
+    final versionLocs = version == null
+        ? <AscLocalization>[]
+        : await _localizations(_versionLocalizationsPath(version.id));
 
-    final written = _files.writeAscText({
-      for (final field in AscTextField.values)
-        field: switch (field.scope) {
-          AscScope.appInfo => appInfoLoc?.valueOf(field),
-          AscScope.version || AscScope.anytime => versionLoc?.valueOf(field),
-        },
-    });
-    for (final path in written) {
-      stdout.writeln('$_prefix 書き出しました: $path');
+    for (final locale in _locales) {
+      final appInfoLoc = appInfoLocs
+          .where((l) => l.locale == locale)
+          .firstOrNull;
+      final versionLoc = versionLocs
+          .where((l) => l.locale == locale)
+          .firstOrNull;
+      if (appInfoLoc == null && versionLoc == null) {
+        stdout.writeln('$_prefix $locale の言語データがストアにありません');
+        continue;
+      }
+      final written = _files.writeAscText(locale, {
+        for (final field in AscTextField.values)
+          field: switch (field.scope) {
+            AscScope.appInfo => appInfoLoc?.valueOf(field),
+            AscScope.version || AscScope.anytime => versionLoc?.valueOf(field),
+          },
+      });
+      for (final path in written) {
+        stdout.writeln('$_prefix 書き出しました: $path');
+      }
     }
     stdout.writeln(
       '$_prefix スクリーンショットは取り込みません(ストアが返す画像は再圧縮されていて元ファイルと一致しないため)。'
-      '管理する場合は元画像を store/asc/$_locale/screenshots/<画面サイズ種別>/ に置いてください',
+      '管理する場合は元画像を store/asc/<ロケール>/screenshots/<画面サイズ種別>/ に置いてください',
     );
   }
 
   /// `store/asc/` の内容をストアへ反映する。[apply] が false なら dry-run。
+  ///
+  /// `store.yaml` の全ロケールを比べてから書き込む。検査で1つでも違反があれば、
+  /// またはストアに無いロケールがあれば、何も書き込まずに止まる。
   Future<void> push({required bool apply}) async {
-    final localText = _files.readAscText();
-    final localScreenshots = _files.readAscScreenshots();
+    final local = {
+      for (final locale in _locales)
+        locale: (
+          text: _files.readAscText(locale),
+          screenshots: _files.readAscScreenshots(locale),
+        ),
+    };
     throwIfViolations([
-      ...checkTextLimits(localText),
-      ...checkAscCharacters(localText),
-      for (final MapEntry(key: displayType, value: images)
-          in localScreenshots.entries)
-        ...checkAscScreenshots(displayType, images),
+      for (final MapEntry(key: locale, value: (:text, :screenshots))
+          in local.entries)
+        ...inLanguage(locale, [
+          ...checkTextLimits(text),
+          ...checkAscCharacters(text),
+          for (final MapEntry(key: displayType, value: images)
+              in screenshots.entries)
+            ...checkAscScreenshots(displayType, images),
+        ]),
     ]);
 
     final state = await _load();
@@ -111,19 +135,76 @@ final class AscCommands {
       }}',
     );
 
+    final patches = <AscLocalization, Map<String, String>>{};
+    final screenshotPlans = <_ScreenshotPlan>[];
+    var changeCount = 0;
+    var pendingCount = 0;
+    for (final MapEntry(key: locale, value: (:text, :screenshots))
+        in local.entries) {
+      final counts = await _compareLocale(
+        selection,
+        locale,
+        text,
+        screenshots,
+        patches: patches,
+        screenshotPlans: screenshotPlans,
+      );
+      changeCount += counts.changes;
+      pendingCount += counts.pending;
+    }
+
+    if (!apply || changeCount == 0) {
+      printDryRunFooter(changeCount);
+      if (pendingCount > 0) {
+        stdout.writeln('今は反映できない変更が$pendingCount件あります(上の表示を参照)');
+      }
+      return;
+    }
+
+    for (final MapEntry(key: loc, value: attributes) in patches.entries) {
+      await _client.patch('${loc.type}/${loc.id}', {
+        'data': {'type': loc.type, 'id': loc.id, 'attributes': attributes},
+      });
+      stdout.writeln(
+        '$_prefix ${loc.locale} / 更新しました: ${attributes.keys.join(', ')}',
+      );
+    }
+    for (final plan in screenshotPlans) {
+      await _replaceScreenshots(plan);
+      stdout.writeln(
+        '$_prefix ${plan.locale} / スクリーンショット ${plan.displayType}: '
+        '${plan.images.length}枚を差し替えました',
+      );
+    }
+  }
+
+  /// 1つのロケールを比べて差分を表示し、書き込む内容を [patches] と
+  /// [screenshotPlans] に足す。変更の件数と、今は反映できない変更の件数を返す。
+  Future<({int changes, int pending})> _compareLocale(
+    AscSelection selection,
+    String locale,
+    Map<AscTextField, String> localText,
+    Map<String, List<LocalImage>> localScreenshots, {
+    required Map<AscLocalization, Map<String, String>> patches,
+    required List<_ScreenshotPlan> screenshotPlans,
+  }) async {
     // 書き込み先ごとに、その版の現在値と比べる。
     final localizations = <String, AscLocalization>{}; // 書き込み先のid → 言語データ
-    Future<AscLocalization> locFor(
-      AscWriteTarget target,
-    ) async => switch (target) {
-      WriteToAppInfo(:final appInfo) =>
-        localizations[appInfo.id] ??= await _appInfoLocalization(appInfo.id),
-      WriteToVersion(:final version) =>
-        localizations[version.id] ??= await _versionLocalization(version.id),
-      NotWritable() => throw StateError('unreachable'),
-    };
+    Future<AscLocalization> locFor(AscWriteTarget target) async =>
+        switch (target) {
+          WriteToAppInfo(:final appInfo) =>
+            localizations[appInfo.id] ??= await _appInfoLocalization(
+              appInfo.id,
+              locale,
+            ),
+          WriteToVersion(:final version) =>
+            localizations[version.id] ??= await _versionLocalization(
+              version.id,
+              locale,
+            ),
+          NotWritable() => throw StateError('unreachable'),
+        };
 
-    final patches = <AscLocalization, Map<String, String>>{};
     var changeCount = 0;
     var pendingCount = 0;
     for (final MapEntry(key: field, value: local) in localText.entries) {
@@ -136,8 +217,8 @@ final class AscCommands {
         };
         if (readFrom == null) continue;
         final loc = field.scope == AscScope.appInfo
-            ? await _appInfoLocalization(readFrom.id)
-            : await _versionLocalization(readFrom.id);
+            ? await _appInfoLocalization(readFrom.id, locale)
+            : await _versionLocalization(readFrom.id, locale);
         final changes = diffFields(
           local: {field: local},
           remote: {field: loc.valueOf(field)},
@@ -145,7 +226,7 @@ final class AscCommands {
         if (changes.single is Changed) {
           pendingCount++;
           stdout.writeln(
-            '$_prefix ${field.label}: 変更あり(今は反映できません: ${target.reason})',
+            '$_prefix $locale / ${field.label}: 変更あり(今は反映できません: ${target.reason})',
           );
         }
         continue;
@@ -155,19 +236,20 @@ final class AscCommands {
         local: {field: local},
         remote: {field: loc.valueOf(field)},
       );
-      changeCount += printFieldChanges('$_prefix $_locale /', changes);
+      changeCount += printFieldChanges('$_prefix $locale /', changes);
       if (changes.single case Changed(:final local)) {
         (patches[loc] ??= {})[ascAttributeName(field)] = local;
       }
     }
 
     // スクリーンショットはバージョン単位。編集中のバージョンにだけ書ける。
-    final screenshotPlans = <_ScreenshotPlan>[];
     if (localScreenshots.isNotEmpty) {
       final editable = selection.editableVersion;
       if (editable == null) {
         pendingCount++;
-        stdout.writeln('$_prefix スクリーンショット: 編集中のバージョンが無いため今は比較・反映しません');
+        stdout.writeln(
+          '$_prefix $locale / スクリーンショット: 編集中のバージョンが無いため今は比較・反映しません',
+        );
       } else {
         final versionLoc = await locFor(WriteToVersion(editable));
         final sets = [
@@ -194,15 +276,16 @@ final class AscCommands {
             [for (final s in remote) s.sourceFileChecksum],
           );
           if (same) {
-            stdout.writeln('$_prefix スクリーンショット $displayType: 変更なし');
+            stdout.writeln('$_prefix $locale / スクリーンショット $displayType: 変更なし');
           } else {
             changeCount++;
             stdout.writeln(
-              '$_prefix スクリーンショット $displayType: 変更あり'
+              '$_prefix $locale / スクリーンショット $displayType: 変更あり'
               '(ストア${remote.length}枚 → ファイル${images.length}枚。全枚を差し替えます)',
             );
             screenshotPlans.add(
               _ScreenshotPlan(
+                locale: locale,
                 displayType: displayType,
                 versionLocalizationId: versionLoc.id,
                 existingSetId: set?.id,
@@ -214,27 +297,7 @@ final class AscCommands {
         }
       }
     }
-
-    if (!apply || changeCount == 0) {
-      printDryRunFooter(changeCount);
-      if (pendingCount > 0) {
-        stdout.writeln('今は反映できない変更が$pendingCount件あります(上の表示を参照)');
-      }
-      return;
-    }
-
-    for (final MapEntry(key: loc, value: attributes) in patches.entries) {
-      await _client.patch('${loc.type}/${loc.id}', {
-        'data': {'type': loc.type, 'id': loc.id, 'attributes': attributes},
-      });
-      stdout.writeln('$_prefix 更新しました: ${attributes.keys.join(', ')}');
-    }
-    for (final plan in screenshotPlans) {
-      await _replaceScreenshots(plan);
-      stdout.writeln(
-        '$_prefix スクリーンショット ${plan.displayType}: ${plan.images.length}枚を差し替えました',
-      );
-    }
+    return (changes: changeCount, pending: pendingCount);
   }
 
   /// [ipa] を App Store Connect へアップロードする(使う側のリリーススクリプトから呼ぶ)。
@@ -310,7 +373,7 @@ final class AscCommands {
     required String buildNumber,
     required bool apply,
   }) async {
-    final notes = _files.readReleaseNotes(versionName);
+    final notes = _files.readAscReleaseNotes(versionName);
 
     final state = await _load();
     final existing = state.versions
@@ -359,17 +422,20 @@ final class AscCommands {
     // 受け付けた「→」入りの文面のままでも止めない(2026-11-06に1.0で踏んだ)。
     if (!isFirstRelease) {
       throwIfViolations([
-        ?checkReleaseNotes(
-          notes,
-          label: 'リリースノート($versionName)',
-          max: ascReleaseNotesMax,
-        ),
-        for (final character in ascRejectedCharacters)
-          if (notes.contains(character))
-            RejectedCharacter(
+        for (final MapEntry(key: locale, value: text) in notes.entries)
+          ...inLanguage(locale, [
+            ?checkReleaseNotes(
+              text,
               label: 'リリースノート($versionName)',
-              character: character,
+              max: ascReleaseNotesMax,
             ),
+            for (final character in ascRejectedCharacters)
+              if (text.contains(character))
+                RejectedCharacter(
+                  label: 'リリースノート($versionName)',
+                  character: character,
+                ),
+          ]),
       ]);
     }
 
@@ -384,9 +450,11 @@ final class AscCommands {
     if (isFirstRelease) {
       stdout.writeln('$_prefix 初回の公開のため、リリースノート(このバージョンの新機能)は付けません');
     } else {
-      stdout
-        ..writeln('$_prefix リリースノート:')
-        ..writeln(notes.split('\n').map((l) => '    $l').join('\n'));
+      for (final MapEntry(key: locale, value: text) in notes.entries) {
+        stdout
+          ..writeln('$_prefix リリースノート($locale):')
+          ..writeln(text.split('\n').map((l) => '    $l').join('\n'));
+      }
     }
     stdout.writeln('$_prefix 掲載情報の変更は先に `asc push --apply` で反映しておいてください');
 
@@ -424,15 +492,17 @@ final class AscCommands {
     stdout.writeln('$_prefix ビルドを紐付けました');
 
     if (!isFirstRelease) {
-      final loc = await _versionLocalization(versionId);
-      await _client.patch('appStoreVersionLocalizations/${loc.id}', {
-        'data': {
-          'type': 'appStoreVersionLocalizations',
-          'id': loc.id,
-          'attributes': {'whatsNew': notes},
-        },
-      });
-      stdout.writeln('$_prefix リリースノートを書きました');
+      for (final MapEntry(key: locale, value: text) in notes.entries) {
+        final loc = await _versionLocalization(versionId, locale);
+        await _client.patch('appStoreVersionLocalizations/${loc.id}', {
+          'data': {
+            'type': 'appStoreVersionLocalizations',
+            'id': loc.id,
+            'attributes': {'whatsNew': text},
+          },
+        });
+        stdout.writeln('$_prefix リリースノートを書きました($locale)');
+      }
     }
 
     // まだ送っていない提出物があれば使い回す(1アプリにつき1つしか作れない)。
@@ -509,22 +579,34 @@ final class AscCommands {
     return _AppState(app: app, appInfos: appInfos, versions: versions);
   }
 
-  Future<AscLocalization> _appInfoLocalization(String appInfoId) =>
-      _localization('appInfos/$appInfoId/appInfoLocalizations');
+  String _appInfoLocalizationsPath(String appInfoId) =>
+      'appInfos/$appInfoId/appInfoLocalizations';
 
-  Future<AscLocalization> _versionLocalization(String versionId) =>
-      _localization('appStoreVersions/$versionId/appStoreVersionLocalizations');
+  String _versionLocalizationsPath(String versionId) =>
+      'appStoreVersions/$versionId/appStoreVersionLocalizations';
 
-  Future<AscLocalization> _localization(String path) async {
-    final locs = [
-      for (final r in await _client.getAll(path))
-        AscLocalization.fromResource(r),
-    ];
-    final loc = locs.where((l) => l.locale == _locale).firstOrNull;
+  Future<AscLocalization> _appInfoLocalization(
+    String appInfoId,
+    String locale,
+  ) => _localization(_appInfoLocalizationsPath(appInfoId), locale);
+
+  Future<AscLocalization> _versionLocalization(
+    String versionId,
+    String locale,
+  ) => _localization(_versionLocalizationsPath(versionId), locale);
+
+  Future<List<AscLocalization>> _localizations(String path) async => [
+    for (final r in await _client.getAll(path)) AscLocalization.fromResource(r),
+  ];
+
+  Future<AscLocalization> _localization(String path, String locale) async {
+    final loc = (await _localizations(path))
+        .where((l) => l.locale == locale)
+        .firstOrNull;
     if (loc == null) {
       throw CliException(
-        '$_locale の言語データがありません($path)。'
-        'App Store Connect で日本語を追加してください',
+        '$locale の言語データがありません($path)。'
+        'App Store Connect でこの言語を追加してください(CLI は言語データを作りません)',
       );
     }
     return loc;
@@ -597,6 +679,7 @@ final class AscCommands {
 
 final class _ScreenshotPlan {
   _ScreenshotPlan({
+    required this.locale,
     required this.displayType,
     required this.versionLocalizationId,
     required this.existingSetId,
@@ -604,6 +687,7 @@ final class _ScreenshotPlan {
     required this.images,
   });
 
+  final String locale;
   final String displayType;
   final String versionLocalizationId;
   final String? existingSetId;
