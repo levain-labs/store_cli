@@ -21,13 +21,13 @@ void main() {
       _yaml(_valid.replaceFirst('ja\n', ' ja \n')),
     );
     expect(config.play.packageName, 'jp.example.app');
-    expect(config.play.language, 'ja-JP');
+    expect(config.play.languages, ['ja-JP']);
     expect(
       config.play.serviceAccount,
       'publisher@example.iam.gserviceaccount.com',
     );
     expect(config.asc.bundleId, 'jp.example.ios');
-    expect(config.asc.locale, 'ja');
+    expect(config.asc.locales, ['ja']);
   });
 
   test('節が無い・値が無い・空はどのキーかを示して失敗する', () {
@@ -87,6 +87,59 @@ void main() {
           contains('`ios`'),
         ),
       ),
+    );
+  });
+
+  test('複数の言語は languages / locales にリストで書く(先頭が既定)', () {
+    final config = parseStoreConfig(
+      _yaml(
+        _valid
+            .replaceFirst('language: ja-JP', 'languages: [ja-JP, en-US]')
+            .replaceFirst('locale: ja', 'locales:\n    - ja\n    - " en-US "'),
+      ),
+    );
+    expect(config.play.languages, ['ja-JP', 'en-US']);
+    expect(config.asc.locales, ['ja', 'en-US']);
+  });
+
+  test('language と languages の併記・空のリスト・重複・文字列以外は失敗する', () {
+    Matcher fails(String part) => throwsA(
+      isA<FormatException>().having(
+        (e) => e.message,
+        'message',
+        contains(part),
+      ),
+    );
+    expect(
+      () => parseStoreConfig(
+        _yaml(
+          _valid.replaceFirst(
+            '  language: ja-JP\n',
+            '  language: ja-JP\n  languages: [en-US]\n',
+          ),
+        ),
+      ),
+      fails('どちらか一方'),
+    );
+    expect(
+      () => parseStoreConfig(
+        _yaml(_valid.replaceFirst('locale: ja', 'locales: []')),
+      ),
+      fails('asc.locales'),
+    );
+    expect(
+      () => parseStoreConfig(
+        _yaml(
+          _valid.replaceFirst('language: ja-JP', 'languages: [ja-JP, ja-JP]'),
+        ),
+      ),
+      fails('2回'),
+    );
+    expect(
+      () => parseStoreConfig(
+        _yaml(_valid.replaceFirst('locale: ja', 'locales: [ja, 1]')),
+      ),
+      fails('asc.locales'),
     );
   });
 }

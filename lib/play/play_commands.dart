@@ -32,8 +32,8 @@ final class PlayCommands {
   /// `store.yaml` の `play.package_name`。
   String get playPackageName => _files.config.play.packageName;
 
-  /// `store.yaml` の `play.language`。
-  String get _language => _files.playLanguage;
+  /// `store.yaml` の `play.languages`。
+  List<String> get _languages => _files.playLanguages;
 
   /// いま実行中のAPI呼び出しの説明。失敗したとき、どの手順で落ちたかを示す
   /// (Playの403/400は本文が短く、どの呼び出しか分からないため)。
@@ -44,126 +44,63 @@ final class PlayCommands {
   /// 画像は取り込まない。ストアが返すのはプレビュー用に再圧縮された画像で、
   /// 元ファイルとハッシュが一致せず、次の `push` が全画像を差分と見なすため。
   Future<void> pull() => _withEdit((editId) async {
-    final listing = await _getListing(editId);
-    if (listing == null) {
-      stdout.writeln('$_prefix $_language の掲載情報がストアにありません');
-      return false;
-    }
-    final written = _files.writePlayText({
-      PlayTextField.title: listing.title,
-      PlayTextField.shortDescription: listing.shortDescription,
-      PlayTextField.fullDescription: listing.fullDescription,
-    });
-    for (final path in written) {
-      stdout.writeln('$_prefix 書き出しました: $path');
+    for (final language in _languages) {
+      final listing = await _getListing(editId, language);
+      if (listing == null) {
+        stdout.writeln('$_prefix $language の掲載情報がストアにありません');
+        continue;
+      }
+      final written = _files.writePlayText(language, {
+        PlayTextField.title: listing.title,
+        PlayTextField.shortDescription: listing.shortDescription,
+        PlayTextField.fullDescription: listing.fullDescription,
+      });
+      for (final path in written) {
+        stdout.writeln('$_prefix 書き出しました: $path');
+      }
     }
     stdout.writeln(
       '$_prefix 画像は取り込みません(ストアが返す画像は再圧縮されていて元ファイルと一致しないため)。'
-      '管理する場合は元画像を store/play/$_language/images/ に置いてください',
+      '管理する場合は元画像を store/play/<言語>/images/ に置いてください',
     );
     return false;
   });
 
   /// `store/play/` の内容をストアへ反映する。[apply] が false なら dry-run。
+  ///
+  /// `store.yaml` の全言語を1つの編集(edit)にまとめる。検査で1つでも違反が
+  /// あれば何も送らず、確定するときは全言語が一度に反映される。
   Future<void> push({required bool apply}) async {
-    final localText = _files.readPlayText();
-    final localImages = {
-      for (final type in PlayImageType.values)
-        type: ?_files.readPlayImages(type),
+    final local = {
+      for (final language in _languages)
+        language: (
+          text: _files.readPlayText(language),
+          images: {
+            for (final type in PlayImageType.values)
+              type: ?_files.readPlayImages(language, type),
+          },
+        ),
     };
     throwIfViolations([
-      ...checkTextLimits(localText),
-      for (final MapEntry(key: type, value: images) in localImages.entries)
-        ...checkPlayImages(type, images),
+      for (final MapEntry(key: language, value: (:text, :images))
+          in local.entries)
+        ...inLanguage(language, [
+          ...checkTextLimits(text),
+          for (final MapEntry(key: type, value: list) in images.entries)
+            ...checkPlayImages(type, list),
+        ]),
     ]);
 
     await _withEdit((editId) async {
-      final remote = await _getListing(editId);
-      final textChanges = diffFields(
-        local: localText,
-        remote: {
-          PlayTextField.title: remote?.title,
-          PlayTextField.shortDescription: remote?.shortDescription,
-          PlayTextField.fullDescription: remote?.fullDescription,
-        },
-      );
-      var changeCount = printFieldChanges('$_prefix $_language /', textChanges);
-
-      final changedImageTypes = <PlayImageType>[];
-      for (final MapEntry(key: type, value: images) in localImages.entries) {
-        _step = '画像の一覧の取得(edits.images.list)';
-        final remoteImages = await _api.edits.images.list(
-          playPackageName,
-          editId,
-          _language,
-          type.apiName,
-        );
-        final remoteHashes = [
-          for (final image in remoteImages.images ?? <Image>[]) image.sha256,
-        ];
-        final localHashes = [
-          for (final image in images) sha256.convert(image.bytes).toString(),
-        ];
-        if (sameImageSequence(localHashes, remoteHashes)) {
-          stdout.writeln('$_prefix 画像 ${type.apiName}: 変更なし');
-        } else {
-          changeCount++;
-          changedImageTypes.add(type);
-          stdout.writeln(
-            '$_prefix 画像 ${type.apiName}: 変更あり'
-            '(ストア${remoteHashes.length}枚 → ファイル${images.length}枚。全枚を差し替えます)',
-          );
-        }
+      var changeCount = 0;
+      for (final MapEntry(key: language, value: (:text, :images))
+          in local.entries) {
+        changeCount += await _stageLanguage(editId, language, text, images);
       }
 
       if (changeCount == 0) {
         printDryRunFooter(0);
         return false;
-      }
-
-      // ここから編集へ変更を積む(dry-run でも積んでからサーバーに検査させる)。
-      if (textChanges.any((c) => c is Changed)) {
-        _step = '掲載情報の更新(edits.listings.update)';
-        await _api.edits.listings.update(
-          Listing(
-            language: _language,
-            title: localText[PlayTextField.title] ?? remote?.title,
-            shortDescription:
-                localText[PlayTextField.shortDescription] ??
-                remote?.shortDescription,
-            fullDescription:
-                localText[PlayTextField.fullDescription] ??
-                remote?.fullDescription,
-            // update は掲載情報を丸ごと置き換えるため、管理していない動画URLは引き継ぐ。
-            video: remote?.video,
-          ),
-          playPackageName,
-          editId,
-          _language,
-        );
-      }
-      for (final type in changedImageTypes) {
-        _step = '画像の削除(edits.images.deleteall)';
-        await _api.edits.images.deleteall(
-          playPackageName,
-          editId,
-          _language,
-          type.apiName,
-        );
-        for (final image in localImages[type]!) {
-          _step = '画像のアップロード(edits.images.upload)';
-          await _api.edits.images.upload(
-            playPackageName,
-            editId,
-            _language,
-            type.apiName,
-            uploadMedia: Media(
-              Stream.value(image.bytes),
-              image.bytes.length,
-              contentType: 'image/png',
-            ),
-          );
-        }
       }
       _step = 'Playの検査(edits.validate)';
       await _api.edits.validate(playPackageName, editId);
@@ -177,6 +114,98 @@ final class PlayCommands {
     }, onCommitted: () => stdout.writeln('$_prefix 反映しました'));
   }
 
+  /// 1つの言語の差分を表示し、変更があれば編集へ積む(dry-run でも積んでから
+  /// サーバーに検査させる)。変更の件数を返す。
+  Future<int> _stageLanguage(
+    String editId,
+    String language,
+    Map<PlayTextField, String> localText,
+    Map<PlayImageType, List<LocalImage>> localImages,
+  ) async {
+    final remote = await _getListing(editId, language);
+    final textChanges = diffFields(
+      local: localText,
+      remote: {
+        PlayTextField.title: remote?.title,
+        PlayTextField.shortDescription: remote?.shortDescription,
+        PlayTextField.fullDescription: remote?.fullDescription,
+      },
+    );
+    var changeCount = printFieldChanges('$_prefix $language /', textChanges);
+
+    final changedImageTypes = <PlayImageType>[];
+    for (final MapEntry(key: type, value: images) in localImages.entries) {
+      _step = '画像の一覧の取得(edits.images.list)';
+      final remoteImages = await _api.edits.images.list(
+        playPackageName,
+        editId,
+        language,
+        type.apiName,
+      );
+      final remoteHashes = [
+        for (final image in remoteImages.images ?? <Image>[]) image.sha256,
+      ];
+      final localHashes = [
+        for (final image in images) sha256.convert(image.bytes).toString(),
+      ];
+      if (sameImageSequence(localHashes, remoteHashes)) {
+        stdout.writeln('$_prefix $language / 画像 ${type.apiName}: 変更なし');
+      } else {
+        changeCount++;
+        changedImageTypes.add(type);
+        stdout.writeln(
+          '$_prefix $language / 画像 ${type.apiName}: 変更あり'
+          '(ストア${remoteHashes.length}枚 → ファイル${images.length}枚。全枚を差し替えます)',
+        );
+      }
+    }
+
+    if (textChanges.any((c) => c is Changed)) {
+      _step = '掲載情報の更新(edits.listings.update)';
+      await _api.edits.listings.update(
+        Listing(
+          language: language,
+          title: localText[PlayTextField.title] ?? remote?.title,
+          shortDescription:
+              localText[PlayTextField.shortDescription] ??
+              remote?.shortDescription,
+          fullDescription:
+              localText[PlayTextField.fullDescription] ??
+              remote?.fullDescription,
+          // update は掲載情報を丸ごと置き換えるため、管理していない動画URLは引き継ぐ。
+          video: remote?.video,
+        ),
+        playPackageName,
+        editId,
+        language,
+      );
+    }
+    for (final type in changedImageTypes) {
+      _step = '画像の削除(edits.images.deleteall)';
+      await _api.edits.images.deleteall(
+        playPackageName,
+        editId,
+        language,
+        type.apiName,
+      );
+      for (final image in localImages[type]!) {
+        _step = '画像のアップロード(edits.images.upload)';
+        await _api.edits.images.upload(
+          playPackageName,
+          editId,
+          language,
+          type.apiName,
+          uploadMedia: Media(
+            Stream.value(image.bytes),
+            image.bytes.length,
+            contentType: 'image/png',
+          ),
+        );
+      }
+    }
+    return changeCount;
+  }
+
   /// 内部テストにある [versionCode] を本番トラックへ出す。
   ///
   /// [send] が false なら下書き(`draft`。Play Consoleで最終確認してから送る)、
@@ -187,13 +216,16 @@ final class PlayCommands {
     required bool apply,
     required bool send,
   }) async {
-    final notes = _files.readReleaseNotes(versionName);
+    final notes = _files.readPlayReleaseNotes(versionName);
     throwIfViolations([
-      ?checkReleaseNotes(
-        notes,
-        label: 'リリースノート($versionName)',
-        max: playReleaseNotesMax,
-      ),
+      for (final MapEntry(key: language, value: text) in notes.entries)
+        ...inLanguage(language, [
+          ?checkReleaseNotes(
+            text,
+            label: 'リリースノート($versionName)',
+            max: playReleaseNotesMax,
+          ),
+        ]),
     ]);
 
     await _withEdit(
@@ -226,8 +258,15 @@ final class PlayCommands {
           ..writeln(
             '$_prefix 本番トラックへ: versionCode $versionCode / $versionName / status=$status',
           )
-          ..writeln('$_prefix リリースノート:')
-          ..writeln(notes.split('\n').map((l) => '    $l').join('\n'));
+          ..writeln(
+            [
+              for (final MapEntry(key: language, value: text)
+                  in notes.entries) ...[
+                '$_prefix リリースノート($language):',
+                ...text.split('\n').map((l) => '    $l'),
+              ],
+            ].join('\n'),
+          );
 
         _step = '本番トラックの更新(edits.tracks.update)';
         await _api.edits.tracks.update(
@@ -238,7 +277,13 @@ final class PlayCommands {
                 name: versionName,
                 versionCodes: ['$versionCode'],
                 status: status,
-                releaseNotes: [LocalizedText(language: _language, text: notes)],
+                // 全言語を1回で送る(トラックの更新はリリースを丸ごと置き換えるため、
+                // 言語ごとに分けると先に送った言語が消える)。
+                releaseNotes: [
+                  for (final MapEntry(key: language, value: text)
+                      in notes.entries)
+                    LocalizedText(language: language, text: text),
+                ],
               ),
             ],
           ),
@@ -339,10 +384,10 @@ final class PlayCommands {
   }
 
   /// 掲載情報を取得する。その言語の掲載情報がまだ無ければ null。
-  Future<Listing?> _getListing(String editId) async {
+  Future<Listing?> _getListing(String editId, String language) async {
     try {
       _step = '掲載情報の取得(edits.listings.get)';
-      return await _api.edits.listings.get(playPackageName, editId, _language);
+      return await _api.edits.listings.get(playPackageName, editId, language);
     } on DetailedApiRequestError catch (e) {
       if (e.status == 404) return null;
       rethrow;

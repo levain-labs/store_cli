@@ -42,7 +42,7 @@ store/
 │  ├─ support_url.txt / marketing_url.txt                  ┘
 │  ├─ promotional_text.txt         # プロモーションテキスト(170字。いつでも変えられる)
 │  └─ screenshots/APP_IPHONE_67/01.png …  # ディレクトリ名=ASCの画面サイズ種別(10枚まで)
-└─ release-notes/<バージョン名>.txt # 例 1.0.1.txt。両ストア共通(Playの上限500字に合わせる)
+└─ release-notes/[<言語>/]<バージョン名>.txt # 例 1.0.1.txt。両ストア共通(Playの上限500字に合わせる)。下の「複数の言語」
 ```
 
 ```yaml
@@ -55,6 +55,24 @@ asc:
   bundle_id: com.example.app
   locale: ja                             # store/asc/<locale>/ のディレクトリ名
 ```
+
+### 複数の言語
+
+`language` / `locale` の代わりに `languages` / `locales` をリストで書く(どちらか一方だけ)。先頭が既定の言語。
+
+```yaml
+play:
+  languages: [ja-JP, en-US]   # store/play/ja-JP/ と store/play/en-US/
+asc:
+  locales: [ja, en-US]        # store/asc/ja/ と store/asc/en-US/
+```
+
+- `pull` / `push` は全言語をまとめて扱う。検査で1つでも違反があれば、どの言語にも何も送らない(違反の表示には言語が付く)
+- Play の `push` は全言語を1つの編集(edit)に積んで一度に確定する。ASC の `push` は全言語を比べ終えてから書き込むので、ストアに無いロケールがあれば何も書かずに止まる
+- リリースノートは言語ごとに1ファイル。`submit` は全言語を1回で送り、1言語でも無ければ止まる(一部の言語だけ出さない)。言語ごとに次の順で探す:
+  1. `release-notes/<言語コード>/<バージョン名>.txt`(例 `en-US/1.0.1.txt`)
+  2. `release-notes/<主言語>/<バージョン名>.txt`(`-` より前。例 `en/1.0.1.txt`)。Play の `ja-JP` と ASC の `ja` のように書き方が違っても1ファイルで済む
+  3. 先頭の言語だけ `release-notes/<バージョン名>.txt`(1言語で使っていたときの置き方)
 
 ```sh
 # store/.env.store
@@ -106,6 +124,7 @@ op run --env-file=store/.env.store -- store asc submit --version 1.0.1 --build 1
 4. 本番公開前のアプリでは、サービスアカウントに Play Console の「Edit and delete draft apps」が無いと、`pull` は通るのに掲載情報の書き込みだけが 403 になる
 5. App Store Connect は文字によって 409 で拒否する(プロモーションテキストの「→」で確認)。見つけたら `lib/domain/limits.dart` の `ascRejectedCharacters` に足す
 6. Google Play はアルファ付きの PNG を受け付けない(CLI の検査が弾く)
+7. App Store Connect の言語データ(ロケール)は CLI が作らない。`locales` に足す前に、App Store Connect でその言語を追加しておく(無いと `push` が何も書かずに止まる)。Play は `push` で新しい言語の掲載情報が作られる
 
 ## 開発
 

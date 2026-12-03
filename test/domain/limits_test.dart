@@ -163,4 +163,15 @@ void main() {
       expect(sameImageSequence(['ab'], [null]), isFalse);
     });
   });
+
+  test('inLanguage は項目名・ファイル名の前に言語を付ける', () {
+    final described = inLanguage('en-US', [
+      const TextTooLong(label: 'タイトル', actual: 31, max: 30),
+      const HasAlpha(fileName: '01.png'),
+    ]).map(describeViolation);
+    expect(described, [
+      'en-US / タイトル: 31字(上限30字)',
+      startsWith('en-US / 01.png: '),
+    ]);
+  });
 }

@@ -93,6 +93,39 @@ String describeViolation(LimitViolation v) => switch (v) {
     '$fileName: ${actual.width}×${actual.height}($requirement)',
 };
 
+/// [violations] の項目名・ファイル名の前に [language] を付ける
+/// (複数の言語を検査したとき、どの言語の違反かを示すため)。
+List<LimitViolation> inLanguage(
+  String language,
+  List<LimitViolation> violations,
+) => [
+  for (final v in violations)
+    switch (v) {
+      TextTooLong(:final label, :final actual, :final max) => TextTooLong(
+        label: '$language / $label',
+        actual: actual,
+        max: max,
+      ),
+      TooManyImages(:final label, :final actual, :final max) => TooManyImages(
+        label: '$language / $label',
+        actual: actual,
+        max: max,
+      ),
+      RejectedCharacter(:final label, :final character) => RejectedCharacter(
+        label: '$language / $label',
+        character: character,
+      ),
+      NotPng(:final fileName) => NotPng(fileName: '$language / $fileName'),
+      HasAlpha(:final fileName) => HasAlpha(fileName: '$language / $fileName'),
+      BadImageSize(:final fileName, :final actual, :final requirement) =>
+        BadImageSize(
+          fileName: '$language / $fileName',
+          actual: actual,
+          requirement: requirement,
+        ),
+    },
+];
+
 /// テキスト項目の字数検査。値が無い(ファイルが無い=管理しない)項目は見ない。
 List<LimitViolation> checkTextLimits<F extends TextFieldSpec>(
   Map<F, String> values,
