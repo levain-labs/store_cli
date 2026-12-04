@@ -8,7 +8,7 @@ name: store_cli
 description: ストア掲載情報CLI(Play / App Store Connect)。アプリ固有の値は store/store.yaml
 publish_to: none
 # リリースのタグ(v<version>)と一致させる。release.yaml が照合する。
-version: 1.1.0
+version: 1.1.1
 
 # 「動く下限」を書く場所。実際に使う版は mise.toml の dart で固定する。
 environment:
