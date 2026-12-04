@@ -135,16 +135,21 @@ final class PlayCommands {
 
     final changedImageTypes = <PlayImageType>[];
     for (final MapEntry(key: type, value: images) in localImages.entries) {
-      _step = '画像の一覧の取得(edits.images.list)';
-      final remoteImages = await _api.edits.images.list(
-        playPackageName,
-        editId,
-        language,
-        type.apiName,
-      );
-      final remoteHashes = [
-        for (final image in remoteImages.images ?? <Image>[]) image.sha256,
-      ];
+      final remoteHashes = <String?>[];
+      // 掲載情報がまだ無い言語には画像も無い。images.list は 404 を返すので聞かない。
+      // (--apply では、下の listings.update がこの言語の掲載情報を作ってから画像を上げる)
+      if (remote != null) {
+        _step = '画像の一覧の取得(edits.images.list)';
+        final remoteImages = await _api.edits.images.list(
+          playPackageName,
+          editId,
+          language,
+          type.apiName,
+        );
+        remoteHashes.addAll([
+          for (final image in remoteImages.images ?? <Image>[]) image.sha256,
+        ]);
+      }
       final localHashes = [
         for (final image in images) sha256.convert(image.bytes).toString(),
       ];
