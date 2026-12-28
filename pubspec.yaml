@@ -22,7 +22,7 @@ dependencies:
   # App Store Connect API の ES256 JWT。.p8(PKCS#8 PEM)をそのまま読める。
   dart_jsonwebtoken: 3.4.1
   # Play Developer API v3 の型付きクライアント(Google公式の自動生成)。
-  googleapis: 17.0.0
+  googleapis: 19.0.0
   # Bearerトークンを付ける http.Client と App Store Connect API の呼び出し。
   http: 1.6.0
   # store/store.yaml(アプリ固有の値)の読み取り。tools/check と同じ版。
