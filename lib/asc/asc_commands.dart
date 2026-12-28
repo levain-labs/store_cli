@@ -1,4 +1,4 @@
-/// 境界: App Store Connect API の `pull` / `push` / `submit`。
+/// 境界: App Store Connect API の `pull` / `push` / `submit` / `rollout`。
 ///
 /// ASCには Play の `edits.validate` に当たるサーバー側の dry-run が無いため、
 /// dry-run は手元の比較と検査だけを行い、何も書き込まない。
@@ -13,6 +13,7 @@ import 'package:store_cli/domain/asc_targets.dart';
 import 'package:store_cli/domain/diff.dart';
 import 'package:store_cli/domain/images.dart';
 import 'package:store_cli/domain/limits.dart';
+import 'package:store_cli/domain/rollout.dart';
 import 'package:store_cli/domain/uploads.dart';
 import 'package:store_cli/domain/listing.dart';
 import 'package:store_cli/report.dart';
@@ -368,10 +369,14 @@ final class AscCommands {
   }
 
   /// TestFlight にあるビルドを選んで審査へ出す。
+  ///
+  /// [phased] なら段階的な公開(7日間)を有効にする。false でも、App Store Connect で
+  /// 有効にしてある設定は変えない。
   Future<void> submit({
     required String versionName,
     required String buildNumber,
     required bool apply,
+    required bool phased,
   }) async {
     final notes = _files.readAscReleaseNotes(versionName);
 
@@ -418,6 +423,15 @@ final class AscCommands {
     final isFirstRelease = !state.versions.any(
       (v) => v.state.live || v.state == AscState.replacedWithNewVersion,
     );
+    if (phased && isFirstRelease) {
+      throw CliException(
+        '初めて公開するバージョンには段階的な公開を使えません(アップデートのときだけ使えます)。'
+        '--phased を外してください',
+      );
+    }
+    final existingPhased = existing == null
+        ? null
+        : await _phasedRelease(existing.id);
     // リリースノートの検査は送るときだけ。初回公開は送らないので、Playが
     // 受け付けた「→」入りの文面のままでも止めない(2026-11-06に1.0で踏んだ)。
     if (!isFirstRelease) {
@@ -446,7 +460,14 @@ final class AscCommands {
         '${existing == null ? '新しく作成します' : '既存(${existing.state.raw})'}',
       )
       ..writeln('$_prefix ビルド: $buildNumber')
-      ..writeln('$_prefix リリース方法: 審査通過後に手動で公開(MANUAL)');
+      ..writeln('$_prefix リリース方法: 審査通過後に手動で公開(MANUAL)')
+      ..writeln(
+        '$_prefix 段階的な公開: ${switch (existingPhased) {
+          final existing? => 'すでに有効です(${existing.label})',
+          null when phased => '有効にします(公開から7日間)',
+          null => 'なし(公開すると全員に届きます)',
+        }}',
+      );
     if (isFirstRelease) {
       stdout.writeln('$_prefix 初回の公開のため、リリースノート(このバージョンの新機能)は付けません');
     } else {
@@ -505,6 +526,19 @@ final class AscCommands {
       }
     }
 
+    if (phased && existingPhased == null) {
+      await _client.post('appStoreVersionPhasedReleases', {
+        'data': {
+          'type': 'appStoreVersionPhasedReleases',
+          'attributes': {'phasedReleaseState': AscPhasedState.inactive.raw},
+          'relationships': {
+            'appStoreVersion': ascRef('appStoreVersions', versionId),
+          },
+        },
+      });
+      stdout.writeln('$_prefix 段階的な公開を有効にしました');
+    }
+
     // まだ送っていない提出物があれば使い回す(1アプリにつき1つしか作れない)。
     final open = [
       for (final r in await _client.getAll('reviewSubmissions', {
@@ -539,7 +573,51 @@ final class AscCommands {
         'attributes': {'submitted': true},
       },
     });
-    stdout.writeln('$_prefix 審査へ送りました。通過後の公開は App Store Connect で手動で行ってください');
+    stdout.writeln(
+      '$_prefix 審査へ送りました。通過後の公開は App Store Connect で手動で行ってください'
+      '${phased || existingPhased != null ? '。公開した時点から7日間の段階的な公開が始まります' : ''}',
+    );
+  }
+
+  /// 公開中のバージョンの段階的な公開を表示し、[action] があれば状態を変える。
+  Future<void> rollout({
+    required SharedRolloutAction? action,
+    required bool apply,
+  }) async {
+    final live = (await _load()).selection.liveVersion;
+    if (live == null) {
+      throw CliException('公開中のバージョンがありません');
+    }
+    final current = await _phasedRelease(live.id);
+    if (current == null) {
+      throw CliException(
+        '公開中のバージョン ${live.label} には段階的な公開の設定がありません'
+        '(審査に出すときに `asc submit --phased` で有効にします)',
+      );
+    }
+    stdout.writeln('$_prefix ${live.label} の段階的な公開: ${current.label}');
+    if (action == null) return;
+
+    switch (planAscRollout(current.state, action)) {
+      case RolloutRejected(:final reason):
+        throw CliException(reason);
+      case RolloutUnchanged():
+        stdout.writeln('$_prefix すでに ${current.state.raw} です。変更はありません');
+      case RolloutChange(:final next):
+        stdout.writeln('$_prefix ${current.state.raw} → ${next.raw}');
+        if (!apply) {
+          stdout.writeln('dry-run: 反映するには --apply を付けてください');
+          return;
+        }
+        await _client.patch('appStoreVersionPhasedReleases/${current.id}', {
+          'data': {
+            'type': 'appStoreVersionPhasedReleases',
+            'id': current.id,
+            'attributes': {'phasedReleaseState': next.raw},
+          },
+        });
+        stdout.writeln('$_prefix 反映しました');
+    }
   }
 
   // ---- 読み込み ----
@@ -577,6 +655,13 @@ final class AscCommands {
           ),
         );
     return _AppState(app: app, appInfos: appInfos, versions: versions);
+  }
+
+  Future<AscPhasedRelease?> _phasedRelease(String versionId) async {
+    final resource = await _client.getOrNull(
+      'appStoreVersions/$versionId/appStoreVersionPhasedRelease',
+    );
+    return resource == null ? null : AscPhasedRelease.fromResource(resource);
   }
 
   String _appInfoLocalizationsPath(String appInfoId) =>

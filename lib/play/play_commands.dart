@@ -1,4 +1,4 @@
-/// 境界: Google Play Developer API v3 の `pull` / `push` / `submit`。
+/// 境界: Google Play Developer API v3 の `pull` / `push` / `submit` / `rollout`。
 ///
 /// Playは変更を1つの「編集(edit)」にまとめてから確定する、トランザクション型の
 /// API。dry-run でも実際に編集へ変更を積んでから `edits.validate` で
@@ -16,6 +16,7 @@ import 'package:store_cli/cli_exception.dart';
 import 'package:store_cli/domain/diff.dart';
 import 'package:store_cli/domain/images.dart';
 import 'package:store_cli/domain/limits.dart';
+import 'package:store_cli/domain/rollout.dart';
 import 'package:store_cli/domain/uploads.dart';
 import 'package:store_cli/domain/listing.dart';
 import 'package:store_cli/report.dart';
@@ -213,13 +214,14 @@ final class PlayCommands {
 
   /// 内部テストにある [versionCode] を本番トラックへ出す。
   ///
-  /// [send] が false なら下書き(`draft`。Play Consoleで最終確認してから送る)、
-  /// true なら `completed`(確定と同時に審査へ送られる)。
+  /// [status] が [PlayDraft] なら下書き(Play Consoleで最終確認してから送る)。
+  /// [PlayCompleted](全員に公開)と [PlayInProgress](段階的な公開)は、確定と
+  /// 同時に審査へ送られる。
   Future<void> submit({
     required String versionName,
     required int versionCode,
     required bool apply,
-    required bool send,
+    required PlayReleaseStatus status,
   }) async {
     final notes = _files.readPlayReleaseNotes(versionName);
     throwIfViolations([
@@ -233,6 +235,9 @@ final class PlayCommands {
         ]),
     ]);
 
+    bool hasVersionCode(TrackRelease release) =>
+        release.versionCodes?.contains('$versionCode') ?? false;
+
     await _withEdit(
       (editId) async {
         _step = '内部テストのトラックの取得(edits.tracks.get)';
@@ -243,7 +248,7 @@ final class PlayCommands {
         );
         final release = [
           for (final r in internal.releases ?? <TrackRelease>[])
-            if (r.versionCodes?.contains('$versionCode') ?? false) r,
+            if (hasVersionCode(r)) r,
         ].firstOrNull;
         if (release == null) {
           throw CliException(
@@ -258,10 +263,9 @@ final class PlayCommands {
           );
         }
 
-        final status = send ? 'completed' : 'draft';
         stdout
           ..writeln(
-            '$_prefix 本番トラックへ: versionCode $versionCode / $versionName / status=$status',
+            '$_prefix 本番トラックへ: versionCode $versionCode / $versionName / status=${status.label}',
           )
           ..writeln(
             [
@@ -273,46 +277,167 @@ final class PlayCommands {
             ].join('\n'),
           );
 
-        _step = '本番トラックの更新(edits.tracks.update)';
-        await _api.edits.tracks.update(
-          Track(
-            track: 'production',
-            releases: [
-              TrackRelease(
-                name: versionName,
-                versionCodes: ['$versionCode'],
-                status: status,
-                // 全言語を1回で送る(トラックの更新はリリースを丸ごと置き換えるため、
-                // 言語ごとに分けると先に送った言語が消える)。
-                releaseNotes: [
-                  for (final MapEntry(key: language, value: text)
-                      in notes.entries)
-                    LocalizedText(language: language, text: text),
-                ],
-              ),
+        final production = await _productionReleases(editId);
+        for (final same in production.where(hasVersionCode)) {
+          // 出し直すと、配信中のリリースが下書きや最初の割合に戻ってしまう。
+          if (_statusOf(same) is PlayRollout) {
+            throw CliException(
+              'versionCode $versionCode はすでに段階的な公開の途中です: ${_describe(same)}。'
+              '変更は `play rollout` で行ってください',
+            );
+          }
+          _printExistingRelease(same, keeps: false);
+        }
+        await _updateProduction(
+          editId,
+          TrackRelease(
+            name: versionName,
+            versionCodes: ['$versionCode'],
+            // 全言語を1回で送る(トラックの更新はリリースを丸ごと置き換えるため、
+            // 言語ごとに分けると先に送った言語が消える)。
+            releaseNotes: [
+              for (final MapEntry(key: language, value: text) in notes.entries)
+                LocalizedText(language: language, text: text),
             ],
           ),
-          playPackageName,
-          editId,
-          'production',
+          next: status,
+          others: production.where((r) => !hasVersionCode(r)),
+          keepsDraft: false,
         );
-        _step = 'Playの検査(edits.validate)';
-        await _api.edits.validate(playPackageName, editId);
-        stdout.writeln('$_prefix Playの検査(edits.validate)を通りました');
 
         if (!apply) {
-          stdout.writeln('dry-run: 反映するには --apply を付けてください(審査へ送るには --send も)');
+          stdout.writeln(
+            status is PlayDraft
+                ? 'dry-run: 反映するには --apply を付けてください(審査へ送るには --send も)'
+                : 'dry-run: 審査へ送るには --apply --send を付けてください',
+          );
           return false;
         }
         return true;
       },
       onCommitted: () => stdout.writeln(
-        send
-            ? '$_prefix 本番トラックへ送りました(審査に入ります)'
-            : '$_prefix 下書きを作成しました。Play Consoleの「本番」から内容を確認して審査へ送ってください',
+        status is PlayDraft
+            ? '$_prefix 下書きを作成しました。Play Consoleの「本番」から内容を確認して審査へ送ってください'
+            : '$_prefix 本番トラックへ送りました(審査に入ります)',
       ),
     );
   }
+
+  /// 本番トラックの段階的な公開を表示し、[action] があれば状態を変える。
+  Future<void> rollout({required RolloutAction? action, required bool apply}) =>
+      _withEdit((editId) async {
+        final production = await _productionReleases(editId);
+        final rollouts = [
+          for (final release in production)
+            if (_statusOf(release) case final PlayRollout status)
+              (release: release, status: status),
+        ];
+        final target =
+            rollouts.where((r) => r.status is PlayInProgress).firstOrNull ??
+            rollouts.firstOrNull;
+        if (target == null) {
+          throw CliException(
+            [
+              '本番トラックに段階的な公開の途中のリリースがありません。いまの本番トラック:',
+              if (production.isEmpty) '  (リリースなし)',
+              for (final release in production) '  - ${_describe(release)}',
+            ].join('\n'),
+          );
+        }
+        final (:release, :status) = target;
+        stdout.writeln('$_prefix 段階的な公開: ${_describe(release)}');
+        if (action == null) return false;
+
+        switch (planPlayRollout(status, action)) {
+          case RolloutRejected(:final reason):
+            throw CliException(reason);
+          case RolloutUnchanged():
+            stdout.writeln('$_prefix すでに ${status.label} です。変更はありません');
+            return false;
+          case RolloutChange(:final next):
+            stdout.writeln('$_prefix ${status.label} → ${next.label}');
+            await _updateProduction(
+              editId,
+              release,
+              next: next,
+              others: production.where((r) => !identical(r, release)),
+              keepsDraft: true,
+            );
+        }
+        if (!apply) {
+          stdout.writeln('dry-run: 反映するには --apply を付けてください');
+          return false;
+        }
+        return true;
+      }, onCommitted: () => stdout.writeln('$_prefix 反映しました'));
+
+  /// 本番トラックのリリース。まだ何も出していなければ(404)空。
+  Future<List<TrackRelease>> _productionReleases(String editId) async {
+    try {
+      _step = '本番トラックの取得(edits.tracks.get)';
+      final track = await _api.edits.tracks.get(
+        playPackageName,
+        editId,
+        'production',
+      );
+      return track.releases ?? [];
+    } on DetailedApiRequestError catch (error) {
+      if (error.status == 404) return [];
+      rethrow;
+    }
+  }
+
+  /// [release] を [next] の状態にし、[others] のうち残すものと一緒に本番トラックへ
+  /// 積んで、Playに検査させる。[release] の状態以外の値はそのまま送る。
+  Future<void> _updateProduction(
+    String editId,
+    TrackRelease release, {
+    required PlayReleaseStatus next,
+    required Iterable<TrackRelease> others,
+    required bool keepsDraft,
+  }) async {
+    final kept = <TrackRelease>[];
+    for (final other in others) {
+      final keeps = keepsExistingRelease(
+        _statusOf(other),
+        next: next,
+        keepsDraft: keepsDraft,
+      );
+      if (keeps) kept.add(other);
+      _printExistingRelease(other, keeps: keeps);
+    }
+    release
+      ..status = next.apiName
+      ..userFraction = next.fraction?.value;
+
+    _step = '本番トラックの更新(edits.tracks.update)';
+    await _api.edits.tracks.update(
+      Track(track: 'production', releases: [release, ...kept]),
+      playPackageName,
+      editId,
+      'production',
+    );
+    _step = 'Playの検査(edits.validate)';
+    await _api.edits.validate(playPackageName, editId);
+    stdout.writeln('$_prefix Playの検査(edits.validate)を通りました');
+  }
+
+  void _printExistingRelease(TrackRelease release, {required bool keeps}) =>
+      stdout.writeln(
+        '$_prefix 本番の既存のリリース ${_describe(release)}: '
+        '${keeps ? 'そのまま残します' : '置き換えます'}',
+      );
+
+  PlayReleaseStatus? _statusOf(TrackRelease release) => PlayReleaseStatus.parse(
+    status: release.status,
+    userFraction: release.userFraction,
+  );
+
+  /// 例「1.0.1 / versionCode 12 / status=inProgress(10%)」。
+  String _describe(TrackRelease release) =>
+      '${release.name ?? '(名前なし)'}'
+      ' / versionCode ${release.versionCodes?.join(', ') ?? 'なし'}'
+      ' / status=${_statusOf(release)?.label ?? release.status}';
 
   /// [aab] を内部テストのトラックへ出す(使う側のリリーススクリプトから呼ぶ)。
   ///

@@ -109,7 +109,39 @@ store play submit --version 1.0.1 --version-code 12 --apply --send   # 審査へ
 op run --env-file=store/.env.store -- store asc submit --version 1.0.1 --build 12 --apply
 ```
 
-審査通過後の公開は両ストアとも手動。
+審査を通ったあとの公開は、ストアで違う。
+
+- **App Store Connect**: 手動。App Store Connect で公開する(CLI は常に手動公開で提出する)
+- **Google Play**: 自動。Play Console の「管理対象の公開」をオンにしているときだけ手動になる
+
+### 段階的な公開
+
+アップデートを一部の利用者から順に届ける。初めて公開するバージョンには両ストアとも使えない。
+
+```sh
+# Google Play: 10% から始めて、様子を見ながら広げる
+store play submit --version 1.0.1 --version-code 12 --rollout 10                  # dry-run。割合も Play 側の検査に通す
+store play submit --version 1.0.1 --version-code 12 --rollout 10 --apply --send   # 下書きには割合を付けられないので --send が要る
+store play rollout                        # 今の状態を表示する
+store play rollout --percent 50 --apply   # 割合を変える(停止中なら再開する)
+store play rollout --pause --apply        # 停止する
+store play rollout --resume --apply       # 停止したときの割合で再開する
+store play rollout --complete --apply     # 全員に公開する
+
+# App Store Connect: 提出のときに有効にする。手動で公開した時点から始まる
+op run --env-file=store/.env.store -- store asc submit --version 1.0.1 --build 12 --phased --apply
+op run --env-file=store/.env.store -- store asc rollout                      # 公開中のバージョンの状態を表示する
+op run --env-file=store/.env.store -- store asc rollout --pause --apply      # --resume / --complete も同じ
+```
+
+| | Google Play | App Store |
+|---|---|---|
+| 割合 | 自分で決める(0より大きく100未満。小数も可) | Apple が決める(1日目から順に 1・2・5・10・20・50・100%) |
+| 進み方 | `--percent` を実行するまで変わらない | 7日間で自動的に進む |
+| 対象 | 選ばれた割合の利用者 | 自動アップデートをオンにしている利用者。手動なら誰でもいつでもダウンロードできる |
+| 停止 | `--resume` か `--percent` で再開する | 合計30日まで(回数の制限なし) |
+
+`rollout` も既定は dry-run。すでに指定した状態なら、何も書き込まずに成功で終わる。
 
 ## 認証の準備(アプリごとではなく開発者アカウントごとに1回)
 
@@ -125,6 +157,9 @@ op run --env-file=store/.env.store -- store asc submit --version 1.0.1 --build 1
 5. App Store Connect は文字によって 409 で拒否する(プロモーションテキストの「→」で確認)。見つけたら `lib/domain/limits.dart` の `ascRejectedCharacters` に足す
 6. Google Play はアルファ付きの PNG を受け付けない(CLI の検査が弾く)
 7. App Store Connect の言語データ(ロケール)は CLI が作らない。`locales` に足す前に、App Store Connect でその言語を追加しておく(無いと `push` が何も書かずに止まる)。Play は `push` で新しい言語の掲載情報が作られる
+8. 段階的な公開を停止しても、受け取り済みの利用者は前のバージョンに戻らない。直したバージョンを新しく出す
+9. Google Play で段階的な公開の途中に次のバージョンを `play submit --send` すると、途中のリリースは新しいものに置き換わる(下書きを作るだけなら残る)。dry-run が、残すリリースと置き換えるリリースを表示する。段階的な公開の途中の versionCode をもう一度 `play submit` すると止まるので、`play rollout` で変える
+10. `play rollout --complete` のあとは操作できる段階的な公開が無くなるので、もう一度実行するとエラーで止まる(エラーに本番トラックの今の状態が出る)
 
 ## 開発
 

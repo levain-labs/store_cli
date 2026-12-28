@@ -80,6 +80,17 @@ final class AscClient {
         _base.resolve(path).replace(queryParameters: query),
       ))!;
 
+  /// 1件だけの関連リソースを取得する。まだ無ければ(404、または `data` が null)null。
+  Future<AscResource?> getOrNull(String path) async {
+    try {
+      final data = (await get(path))['data'];
+      return data == null ? null : AscResource.fromJson(data as Json);
+    } on AscApiException catch (error) {
+      if (error.status == 404) return null;
+      rethrow;
+    }
+  }
+
   /// 一覧を `links.next` をたどって全件取得する。
   Future<List<AscResource>> getAll(
     String path, [

@@ -7,6 +7,7 @@ library;
 
 import 'package:store_cli/domain/asc_targets.dart';
 import 'package:store_cli/domain/listing.dart';
+import 'package:store_cli/domain/rollout.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -175,6 +176,38 @@ final class AscUploadOperation {
   final int offset;
   final int length;
   final Map<String, String> requestHeaders;
+}
+
+/// 段階的な公開(`appStoreVersionPhasedReleases`)。バージョンに高々1つ。
+final class AscPhasedRelease {
+  AscPhasedRelease.fromResource(AscResource r)
+    : id = r.id,
+      state = AscPhasedState.parse(r.string('phasedReleaseState')),
+      rawState = r.string('phasedReleaseState'),
+      startDate = r.string('startDate'),
+      currentDayNumber = r.attributes['currentDayNumber'] as int?,
+      totalPauseDuration = r.attributes['totalPauseDuration'] as int?;
+
+  final String id;
+  final AscPhasedState state;
+
+  /// 知らない状態のとき、表示に使う元の値。
+  final String? rawState;
+  final String? startDate;
+
+  /// 7日間のうち何日目か。
+  final int? currentDayNumber;
+
+  /// 停止した日数の合計(上限30日)。
+  final int? totalPauseDuration;
+
+  /// 表示用。例「ACTIVE / 3日目(全7日) / 開始 2026-12-01」。
+  String get label => [
+    rawState ?? '状態不明',
+    if (currentDayNumber case final day?) '$day日目(全7日)',
+    if (startDate case final date?) '開始 $date',
+    if (totalPauseDuration case final days? when days > 0) '停止 合計$days日(上限30日)',
+  ].join(' / ');
 }
 
 /// 審査提出(`reviewSubmissions`)。
