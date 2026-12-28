@@ -1,8 +1,11 @@
 // エントリポイント。引数を解釈してコマンドへ振り分けるだけで、ロジックは書かない。
 //
-//   store play pull | push [--apply] | submit --version 1.0.1 --version-code 12 [--apply [--send]]
+//   store play pull | push [--apply]
+//              | submit --version 1.0.1 --version-code 12 [--rollout 10] [--apply [--send]]
+//              | rollout [--percent 50 | --pause | --resume | --complete] [--apply]
 //              | upload --aab app-release.aab --version 1.0.1 --version-code 12 [--apply]
-//   store asc  pull | push [--apply] | submit --version 1.0.1 --build 12 [--apply]
+//   store asc  pull | push [--apply] | submit --version 1.0.1 --build 12 [--phased] [--apply]
+//              | rollout [--pause | --resume | --complete] [--apply]
 //              | upload --ipa app.ipa --version 1.0.1 --build 12 [--apply]
 //
 // 正本は使う側のリポジトリ直下の store/(アプリ固有の値は store/store.yaml)。
@@ -11,6 +14,7 @@ library;
 
 import 'dart:io';
 
+import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:googleapis/androidpublisher/v3.dart';
 
@@ -18,6 +22,7 @@ import 'package:store_cli/asc/asc_client.dart';
 import 'package:store_cli/asc/asc_commands.dart';
 import 'package:store_cli/asc/asc_jwt.dart';
 import 'package:store_cli/cli_exception.dart';
+import 'package:store_cli/domain/rollout.dart';
 import 'package:store_cli/play/play_auth.dart';
 import 'package:store_cli/play/play_commands.dart';
 import 'package:store_cli/store_files.dart';
@@ -58,6 +63,48 @@ String _required(Command<void> command, String name) {
   return value;
 }
 
+/// 段階的な公開の割合(%)を読む。指定が無ければ null。
+UserFraction? _percent(
+  Command<void> command,
+  String name, {
+  required String forEveryone,
+}) {
+  final value = command.argResults!.option(name);
+  if (value == null) return null;
+  return UserFraction.tryParsePercent(value) ??
+      command.usageException(
+        '--$name は0より大きく100より小さい数(%)で指定してください: $value'
+        '(全員に公開するときは $forEveryone)',
+      );
+}
+
+void _addSharedRolloutFlags(ArgParser parser) => parser
+  ..addFlag('pause', negatable: false, help: '停止する(受け取り済みの利用者はそのまま)')
+  ..addFlag('resume', negatable: false, help: '停止から再開する')
+  ..addFlag('complete', negatable: false, help: '残りの全員に公開する')
+  ..addFlag('apply', negatable: false, help: '実際に反映する(省略時は dry-run)');
+
+List<SharedRolloutAction> _sharedRolloutActions(Command<void> command) => [
+  if (command.argResults!.flag('pause')) const PauseRollout(),
+  if (command.argResults!.flag('resume')) const ResumeRollout(),
+  if (command.argResults!.flag('complete')) const CompleteRollout(),
+];
+
+/// 指定された操作を1つに決める。無ければ null(今の状態の表示だけ)。
+A? _singleRolloutAction<A extends RolloutAction>(
+  Command<void> command,
+  List<A> actions, {
+  required String choices,
+}) {
+  if (actions.length > 1) {
+    command.usageException('$choices は1つだけ指定してください');
+  }
+  if (actions.isEmpty && command.argResults!.flag('apply')) {
+    command.usageException('--apply は $choices のどれかと一緒に指定してください');
+  }
+  return actions.firstOrNull;
+}
+
 StoreFiles _files(Command<void> command) =>
     StoreFiles.locate(storeDir: command.globalResults?['store-dir'] as String?);
 
@@ -72,6 +119,7 @@ final class _PlayCommand extends Command<void> {
     addSubcommand(_PlayPull());
     addSubcommand(_PlayPush());
     addSubcommand(_PlaySubmit());
+    addSubcommand(_PlayRollout());
     addSubcommand(_PlayUpload());
   }
 
@@ -135,6 +183,11 @@ final class _PlaySubmit extends _PlaySub {
     argParser
       ..addOption('version', help: '(必須)バージョン名(例 1.0.1)。リリースノートのファイル名になる')
       ..addOption('version-code', help: '(必須)内部テストにある versionCode')
+      ..addOption(
+        'rollout',
+        valueHelp: '%',
+        help: '段階的に公開する。最初に届ける割合(0より大きく100未満。省略時は全員)',
+      )
       ..addFlag('apply', negatable: false, help: '実際に反映する(省略時は dry-run)')
       ..addFlag('send', negatable: false, help: '下書きではなく審査へ送る(--apply と併用)');
   }
@@ -151,12 +204,49 @@ final class _PlaySubmit extends _PlaySub {
     final apply = argResults!.flag('apply');
     final send = argResults!.flag('send');
     if (send && !apply) usageException('--send は --apply と一緒に指定してください');
+    final fraction = _percent(this, 'rollout', forEveryone: '--rollout を付けない');
+    if (fraction != null && apply && !send) {
+      usageException(
+        '--rollout を --apply するときは --send も指定してください(下書きには割合を設定できません)',
+      );
+    }
+    final status = switch (fraction) {
+      final fraction? => PlayInProgress(fraction),
+      null when send => const PlayCompleted(),
+      null => const PlayDraft(),
+    };
     return (commands) => commands.submit(
       versionName: versionName,
       versionCode: code,
       apply: apply,
-      send: send,
+      status: status,
     );
+  }
+}
+
+final class _PlayRollout extends _PlaySub {
+  _PlayRollout() {
+    argParser.addOption(
+      'percent',
+      valueHelp: '%',
+      help: '届ける割合を変える(停止中なら再開する)',
+    );
+    _addSharedRolloutFlags(argParser);
+  }
+
+  @override
+  String get name => 'rollout';
+  @override
+  String get description => '本番トラックの段階的な公開を表示・操作する(操作を省くと表示だけ)';
+  @override
+  Future<void> Function(PlayCommands) bind() {
+    final fraction = _percent(this, 'percent', forEveryone: '--complete');
+    final action = _singleRolloutAction<RolloutAction>(this, [
+      if (fraction != null) SetPercent(fraction),
+      ..._sharedRolloutActions(this),
+    ], choices: '--percent / --pause / --resume / --complete');
+    final apply = argResults!.flag('apply');
+    return (commands) => commands.rollout(action: action, apply: apply);
   }
 }
 
@@ -199,6 +289,7 @@ final class _AscCommand extends Command<void> {
     addSubcommand(_AscPull());
     addSubcommand(_AscPush());
     addSubcommand(_AscSubmit());
+    addSubcommand(_AscRollout());
     addSubcommand(_AscUpload());
   }
 
@@ -257,6 +348,11 @@ final class _AscSubmit extends _AscSub {
     argParser
       ..addOption('version', help: '(必須)バージョン名(例 1.0.1)')
       ..addOption('build', help: '(必須)TestFlight にあるビルド番号')
+      ..addFlag(
+        'phased',
+        negatable: false,
+        help: '段階的に公開する(公開から7日間。割合はAppleが決める)',
+      )
       ..addFlag('apply', negatable: false, help: '実際に審査へ出す(省略時は dry-run)');
   }
 
@@ -269,11 +365,34 @@ final class _AscSubmit extends _AscSub {
     final versionName = _required(this, 'version');
     final buildNumber = _required(this, 'build');
     final apply = argResults!.flag('apply');
+    final phased = argResults!.flag('phased');
     return (commands) => commands.submit(
       versionName: versionName,
       buildNumber: buildNumber,
       apply: apply,
+      phased: phased,
     );
+  }
+}
+
+final class _AscRollout extends _AscSub {
+  _AscRollout() {
+    _addSharedRolloutFlags(argParser);
+  }
+
+  @override
+  String get name => 'rollout';
+  @override
+  String get description => '公開中のバージョンの段階的な公開を表示・操作する(操作を省くと表示だけ)';
+  @override
+  Future<void> Function(AscCommands) bind() {
+    final action = _singleRolloutAction(
+      this,
+      _sharedRolloutActions(this),
+      choices: '--pause / --resume / --complete',
+    );
+    final apply = argResults!.flag('apply');
+    return (commands) => commands.rollout(action: action, apply: apply);
   }
 }
 
