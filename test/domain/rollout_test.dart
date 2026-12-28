@@ -220,4 +220,30 @@ void main() {
       }
     });
   });
+
+  group('checkResubmission', () {
+    final ten = PlayInProgress(UserFraction.tryParsePercent('10')!);
+
+    test('段階的な公開の途中なら、どの状態へも出し直せない', () {
+      for (final existing in [ten, PlayHalted(ten.fraction)]) {
+        for (final next in [const PlayDraft(), ten, const PlayCompleted()]) {
+          expect(
+            checkResubmission(existing, next: next),
+            contains('play rollout'),
+          );
+        }
+      }
+    });
+
+    test('全員に公開済みなら、全員への公開としてだけ出し直せる', () {
+      const existing = PlayCompleted();
+      expect(checkResubmission(existing, next: const PlayDraft()), isNotNull);
+      expect(checkResubmission(existing, next: ten), isNotNull);
+      expect(checkResubmission(existing, next: const PlayCompleted()), isNull);
+    });
+
+    test('下書きは出し直せる', () {
+      expect(checkResubmission(const PlayDraft(), next: ten), isNull);
+    });
+  });
 }

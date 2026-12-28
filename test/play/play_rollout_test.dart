@@ -269,6 +269,24 @@ void main() {
       }
     });
 
+    test('全員に公開済みの versionCode は、下書きや段階的な公開に戻さずに止まる', () async {
+      for (final status in [const PlayDraft(), tenPercent]) {
+        final play = FakePlay(production: [submitted('completed')]);
+        await expectLater(
+          submit(play, status),
+          throwsA(
+            isA<CliException>().having(
+              (e) => e.message,
+              'message',
+              contains('全員に公開済み'),
+            ),
+          ),
+        );
+        expect(play.staged, isNull);
+        expect(play.commits, 0);
+      }
+    });
+
     test('本番トラックがまだ無ければ(404)新しいリリースだけを送る', () async {
       final play = FakePlay();
       await submit(play, const PlayDraft());

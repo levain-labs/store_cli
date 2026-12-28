@@ -158,7 +158,7 @@ op run --env-file=store/.env.store -- store asc rollout --pause --apply      # -
 6. Google Play はアルファ付きの PNG を受け付けない(CLI の検査が弾く)
 7. App Store Connect の言語データ(ロケール)は CLI が作らない。`locales` に足す前に、App Store Connect でその言語を追加しておく(無いと `push` が何も書かずに止まる)。Play は `push` で新しい言語の掲載情報が作られる
 8. 段階的な公開を停止しても、受け取り済みの利用者は前のバージョンに戻らない。直したバージョンを新しく出す
-9. Google Play で段階的な公開の途中に次のバージョンを `play submit --send` すると、途中のリリースは新しいものに置き換わる(下書きを作るだけなら残る)。dry-run が、残すリリースと置き換えるリリースを表示する。段階的な公開の途中の versionCode をもう一度 `play submit` すると止まるので、`play rollout` で変える
+9. Google Play で段階的な公開の途中に次のバージョンを `play submit --send` すると、途中のリリースは新しいものに置き換わる(下書きを作るだけなら残る)。dry-run が、残すリリースと置き換えるリリースを表示する。段階的な公開の途中の versionCode をもう一度 `play submit` すると止まるので、`play rollout` で変える。全員に公開済みの versionCode も、下書きや段階的な公開としては出し直せない
 10. `play rollout --complete` のあとは操作できる段階的な公開が無くなるので、もう一度実行するとエラーで止まる(エラーに本番トラックの今の状態が出る)
 
 ## 開発

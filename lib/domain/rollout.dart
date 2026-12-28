@@ -173,6 +173,22 @@ RolloutPlan<PlayReleaseStatus> planPlayRollout(
   (_, CompleteRollout()) => const RolloutChange(PlayCompleted()),
 };
 
+/// 本番トラックに [existing] の状態である versionCode を、`submit` で [next] として
+/// 出し直してよいか。問題があればその説明、無ければ null。
+///
+/// 配信中のリリースを下書きや一部の利用者向けに戻さないため。`edits.validate` は
+/// 公開済みのリリースを `inProgress` に戻す変更も通す(2026-12-28に確認)。
+String? checkResubmission(
+  PlayReleaseStatus? existing, {
+  required PlayReleaseStatus next,
+}) => switch ((existing, next)) {
+  (PlayRollout(), _) =>
+    'この versionCode はすでに段階的な公開の途中です。変更は `play rollout` で行ってください',
+  (PlayCompleted(), PlayDraft() || PlayRollout()) =>
+    'この versionCode はすでに全員に公開済みです。新しい versionCode のビルドを提出してください',
+  _ => null,
+};
+
 /// 本番トラックの別のリリースが [next] になるとき、[existing] のリリースも
 /// 送り直して残すか。
 ///

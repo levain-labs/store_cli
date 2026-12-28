@@ -279,12 +279,9 @@ final class PlayCommands {
 
         final production = await _productionReleases(editId);
         for (final same in production.where(hasVersionCode)) {
-          // 出し直すと、配信中のリリースが下書きや最初の割合に戻ってしまう。
-          if (_statusOf(same) is PlayRollout) {
-            throw CliException(
-              'versionCode $versionCode はすでに段階的な公開の途中です: ${_describe(same)}。'
-              '変更は `play rollout` で行ってください',
-            );
+          final problem = checkResubmission(_statusOf(same), next: status);
+          if (problem != null) {
+            throw CliException('$problem: ${_describe(same)}');
           }
           _printExistingRelease(same, keeps: false);
         }
